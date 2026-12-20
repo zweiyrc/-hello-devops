@@ -1,0 +1,12 @@
+services:
+  web:
+    build:
+      context: .
+      dockerfile: Dockerfile
+
+    image: hello-devops:compose
+
+    ports:
+      - "127.0.0.1:8081:80"
+
+    restart: unless-stopped
