@@ -1,4 +1,4 @@
-name: Hello DevOps CI
+name: Hello DevOps CI/CD
 
 on:
   push:
@@ -11,6 +11,8 @@ permissions:
   contents: read
 
 jobs:
+
+  # JOB 1: Build and test the application
   docker-compose-test:
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -21,12 +23,12 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Verify Docker installation
+      - name: Verify Docker
         run: |
           docker --version
           docker compose version
 
-      - name: Validate Docker Compose
+      - name: Validate Compose
         run: docker compose -f compose.yaml config --quiet
 
       - name: Build and start application
@@ -34,23 +36,77 @@ jobs:
 
       - name: Test application
         run: |
+          echo "Checking Docker container status..."
+          docker compose -f compose.yaml ps -a
+
+          echo "Testing application on port 8081..."
           curl --fail --silent --show-error \
-            --retry 10 --retry-connrefused \
+            --retry 10 \
+            --retry-all-errors \
             --retry-delay 2 \
+            --connect-timeout 3 \
+            --max-time 5 \
             http://127.0.0.1:8081/ \
             -o /tmp/hello-devops.html
 
           grep -Fq "Hello DevOps!" /tmp/hello-devops.html
 
-          echo "PASS: Web application is working!"
+          echo "PASS: Application test successful"
 
-      - name: Show logs if test fails
+      - name: Show logs on failure
         if: failure()
-        run: docker compose -f compose.yaml logs --no-color
+        run: |
+          echo "Docker container status:"
+          docker compose -f compose.yaml ps -a
 
-      - name: Stop and remove test containers
+          echo "Docker container logs:"
+          docker compose -f compose.yaml logs --no-color --tail=100
+
+      - name: Clean up containers
         if: always()
         run: |
-          if [ -f compose.yaml ]; then
-            docker compose -f compose.yaml down --remove-orphans
-          fi
+          docker compose -f compose.yaml down --remove-orphans
+
+  # JOB 2: Publish only after tests pass on main
+  publish-image:
+    needs: docker-compose-test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Prepare lowercase image name
+        id: image
+        run: |
+          echo "name=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and publish Docker image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          push: true
+          tags: |
+            ${{ steps.image.outputs.name }}:latest
+            ${{ steps.image.outputs.name }}:sha-${{ github.sha }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+
