@@ -1,0 +1,108 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+COMPOSE_FILE="/opt/hello-devops/compose.yaml"
+APP_URL="${1:-http://127.0.0.1:8090/}"
+
+DISK_WARN=85
+MEM_WARN=85
+failures=0
+warnings=0
+
+# Reusable functions
+report() {
+    printf '%-20s %s\n' "$1" "$2"
+}
+
+warn() {
+    report "WARNING:" "$1"
+    warnings=$((warnings + 1))
+}
+
+fail() {
+    report "FAIL:" "$1"
+    failures=$((failures + 1))
+}
+
+# Server information
+report "Report time:" "$(date '+%Y-%m-%d %H:%M:%S')"
+report "Hostname:" "$(hostname)"
+
+# CPU load
+cores=$(nproc)
+load_1m=$(awk '{print $1}' /proc/loadavg)
+report "CPU load (1m):" "$load_1m across $cores cores"
+
+# Memory usage
+memory_pct=$(free -k | awk '/^Mem:/ {
+    printf "%.0f", 100 * ($2 - $7) / $2
+}')
+
+report "Memory used:" "${memory_pct}%"
+
+if (( memory_pct >= MEM_WARN )); then
+    warn "Memory usage is at least ${MEM_WARN}%"
+fi
+
+# Root filesystem disk usage
+disk_pct=$(df -P / | awk 'NR==2 {
+    gsub(/%/, "", $5)
+    print $5
+}')
+
+report "Root disk used:" "${disk_pct}%"
+
+if (( disk_pct >= DISK_WARN )); then
+    warn "Root filesystem usage is at least ${DISK_WARN}%"
+fi
+
+# Docker and application container status
+if ! docker info >/dev/null 2>&1; then
+    fail "Docker Engine is not accessible"
+
+elif [[ ! -f "$COMPOSE_FILE" ]]; then
+    fail "Compose file is missing: $COMPOSE_FILE"
+
+elif cid=$(docker compose -f "$COMPOSE_FILE" ps -q web 2>/dev/null); then
+
+    if [[ -n "$cid" ]] && [[ "$(docker inspect -f '{{.State.Running}}' "$cid" 2>/dev/null)" == "true" ]]; then
+        report "Docker web service:" "RUNNING"
+    else
+        fail "Docker web service is not running"
+    fi
+
+else
+    fail "Docker Compose could not inspect the web service"
+fi
+
+# Website availability and content check
+health_file=$(mktemp)
+trap 'rm -f "$health_file"' EXIT
+
+if curl -fsS --retry 2 --retry-connrefused --retry-delay 1 \
+    --connect-timeout 2 --max-time 5 "$APP_URL" \
+    -o "$health_file" 2>/dev/null; then
+
+    if grep -Fq "Hello DevOps!" "$health_file"; then
+        report "Website check:" "PASS (HTTP and content)"
+    else
+        fail "Website returned unexpected content"
+    fi
+
+else
+    fail "Website not reachable: $APP_URL"
+fi
+
+# Final result
+if (( failures > 0 )); then
+    report "OVERALL:" "UNHEALTHY"
+    exit 1
+
+elif (( warnings > 0 )); then
+    report "OVERALL:" "HEALTHY WITH WARNINGS"
+
+else
+    report "OVERALL:" "HEALTHY"
+fi
+
+exit 0
